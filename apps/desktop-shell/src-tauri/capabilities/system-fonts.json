@@ -1,0 +1,10 @@
+{
+  "identifier": "system-fonts",
+  "description": "On-demand read-only system font family enumeration for the main desktop shell window on the local loopback Web UI and registered active remote origins (enforced in Rust against home_login and active_origin).",
+  "webviews": ["main"],
+  "local": false,
+  "remote": {
+    "urls": ["http://*:*/*", "https://*:*/*"]
+  },
+  "permissions": ["allow-list-system-fonts"]
+}

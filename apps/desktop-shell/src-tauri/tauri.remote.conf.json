@@ -1,0 +1,6 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CodexHost Remote",
+  "version": "0.57.0",
+  "identifier": "com.codexhost.remote"
+}

@@ -1,0 +1,72 @@
+CodexHost Remote
+===============
+
+CodexHost Remote is an independent, community-maintained derivative project.
+It is inspired by, and based on source code from, the open-source project
+BytePioneer-AI/codex-host:
+
+    Upstream repository: https://github.com/BytePioneer-AI/codex-host
+    Upstream license:    GNU Lesser General Public License v3.0 (LGPL-3.0)
+
+Upstream reference points for this extraction:
+
+    Base commit:  ebaa96950d62eb796b4584b096318b48b1b594c1
+                  ("feat/remote-thin-client" branch of the upstream repository)
+    Merge base:   8fc4cf1987e032d6c9aada16946644bb3d716dc4
+
+This repository keeps the upstream LGPL-3.0 license verbatim in the LICENSE
+file and remains licensed under LGPL-3.0. Copyright in the upstream source
+code remains with the original codexhost contributors.
+
+Source areas taken from the upstream repository (unmodified except as noted):
+
+    apps/desktop-shell/                  Tauri desktop shell and onboarding UI
+    crates/platform/                     Cross-platform native integration crate
+    crates/launcher/assets/              Application icons
+    scripts/release/package-remote-client.mjs
+    scripts/release/build-remote-update-manifest.mjs
+    scripts/release/prepare-version.mjs
+    scripts/release/targets.mjs
+    scripts/release/macos/{assets.mjs,package-remote.sh,entitlements-app.plist,assets/}
+    scripts/release/windows/{RemoteInstaller.iss,package-remote.ps1,wizard-*.bmp}
+    .github/workflows/remote-client-release.yml
+    tests/release/remote-client-packager.test.mjs
+    rust-toolchain.toml
+
+Derivative modifications made by this repository (starting 2026-12-26):
+
+    - Extracted the standalone remote thin-client workspace into its own
+      repository with an independent root Cargo.toml, package.json and
+      release tooling; the upstream monorepo packages are not included.
+    - Made scripts/release/prepare-version.mjs self-contained by inlining the
+      upstream validateReleaseVersion helper instead of importing the
+      upstream monorepo automation package, and aligned its reported release
+      tag prefix to remote-v*.
+    - Trimmed unused full-installer CLI usage helpers from
+      scripts/release/targets.mjs.
+    - Pointed user-facing issue links and the release page fallback at this
+      repository (https://github.com/jauxgit/codexhost-remote).
+    - Retargeted the release workflow trigger branch to main, adapted
+      tests/release/remote-client-packager.test.mjs for the standalone
+      repository (branch name and full-installer AppId assertion), and added
+      a compact CI workflow for Rust and packaging tests.
+    - Added a NOTICE file, a new README.md and docs/architecture.md, and
+      clarified the Tauri copyright string to note derivative contributors.
+    - Rewrote crates/launcher/assets/README.md so it no longer references
+      files that only exist in the upstream monorepo.
+
+This project is not affiliated with, endorsed by, or published by the
+BytePioneer-AI/codex-host authors. It follows the upstream project's open
+source position: free and open source, local-first, no account binding, no
+reselling of model credits, and no proxying of user credentials. It is a
+client that connects to a CodexHost host service run by the user on a
+machine they control.
+
+Third-party assets:
+
+    - macOS DMG installer background image: create-dmg example background,
+      MIT License, Copyright (c) 2008-2014 Andrey Tarantsov and
+      Copyright (c) 2020 Andrew Janke. See
+      scripts/release/macos/assets/LICENSE-create-dmg-background.txt.
+    - Rust, Tauri, and other third-party dependencies remain under their own
+      respective licenses as declared by their crates and packages.

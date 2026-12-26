@@ -1,0 +1,34 @@
+{
+  "name": "codexhost-remote",
+  "version": "0.57.0",
+  "private": true,
+  "license": "LGPL-3.0-only",
+  "type": "module",
+  "packageManager": "npm@11.8.0",
+  "engines": {
+    "node": ">=22.19.0 <23.0.0 || >=24.0.0 <25.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jauxgit/codexhost-remote.git"
+  },
+  "prettier": {
+    "arrowParens": "always",
+    "endOfLine": "lf",
+    "printWidth": 100,
+    "proseWrap": "preserve",
+    "semi": true,
+    "singleQuote": false,
+    "tabWidth": 2,
+    "trailingComma": "all"
+  },
+  "scripts": {
+    "release:prepare": "node scripts/release/prepare-version.mjs",
+    "release:package-remote": "node scripts/release/package-remote-client.mjs",
+    "release:update-manifest": "node scripts/release/build-remote-update-manifest.mjs",
+    "test:release": "vitest run --config tests/vitest.config.js"
+  },
+  "devDependencies": {
+    "vitest": "4.1.10"
+  }
+}
