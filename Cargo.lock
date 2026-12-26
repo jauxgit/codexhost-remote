@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "codexhost-platform"
-version = "0.57.0"
+version = "0.60.0"
 dependencies = [
  "libproc",
  "nix",
