@@ -57,84 +57,78 @@ pub(crate) fn install_windows(
     let pending_uris = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
     let mut token = 0;
     let starting_uris = Arc::clone(&pending_uris);
-    unsafe {
-        webview.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                if let Some(args) = args {
-                    // SAFETY: `args` is a live WebView2 event argument; the
-                    // returned PWSTR is CoTaskMem-allocated and freed by `take_pwstr`.
-                    unsafe {
-                        let mut navigation_id = 0_u64;
-                        let mut uri = PWSTR::null();
-                        if args.NavigationId(&mut navigation_id).is_ok()
-                            && args.Uri(&mut uri).is_ok()
-                        {
-                            let mut uris = starting_uris.lock().unwrap();
-                            if uris.len() >= 32 {
-                                uris.clear();
-                            }
-                            uris.insert(navigation_id, take_pwstr(uri));
-                        }
+    let starting_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            // SAFETY: `args` is a live WebView2 event argument; the
+            // returned PWSTR is CoTaskMem-allocated and freed by `take_pwstr`.
+            unsafe {
+                let mut navigation_id = 0_u64;
+                let mut uri = PWSTR::null();
+                if args.NavigationId(&mut navigation_id).is_ok() && args.Uri(&mut uri).is_ok() {
+                    let mut uris = starting_uris.lock().unwrap();
+                    if uris.len() >= 32 {
+                        uris.clear();
                     }
+                    uris.insert(navigation_id, take_pwstr(uri));
                 }
-                Ok(())
-            })),
-            &mut token,
-        )?;
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        webview.add_NavigationStarting(&starting_handler, &mut token)?;
     }
     let mut token = 0;
+    let completed_handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        // SAFETY: all calls operate on live WebView2 event arguments.
+        unsafe {
+            let mut navigation_id = 0_u64;
+            if args.NavigationId(&mut navigation_id).is_err() {
+                return Ok(());
+            }
+            let completed_url = pending_uris.lock().unwrap().remove(&navigation_id);
+            let mut success = BOOL::default();
+            if args.IsSuccess(&mut success).is_err() {
+                return Ok(());
+            }
+            if success.as_bool() {
+                confirm_committed_switch(&app, completed_url.as_deref());
+                return Ok(());
+            }
+            // A non-zero HTTP status means the host answered; HTTP error
+            // pages (for example an invalid-token 401) are not transport
+            // failures and must keep rendering.
+            let mut http_status = 0;
+            if args
+                .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                .is_ok_and(|args| args.HttpStatusCode(&mut http_status).is_ok())
+                && http_status > 0
+            {
+                return Ok(());
+            }
+            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            if args.WebErrorStatus(&mut status).is_err() {
+                return Ok(());
+            }
+            if let Some(reason) =
+                windows_navigation_failure_reason(status.0, completed_url.as_deref())
+                && handle_host_switch_navigation_failure(
+                    &app,
+                    completed_url.as_deref(),
+                    &reason,
+                    true,
+                )
+            {
+                restore_previous_document_after_rollback(&app);
+            }
+        }
+        Ok(())
+    }));
     unsafe {
-        webview.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                // SAFETY: all calls operate on live WebView2 event arguments.
-                unsafe {
-                    let mut navigation_id = 0_u64;
-                    if args.NavigationId(&mut navigation_id).is_err() {
-                        return Ok(());
-                    }
-                    let completed_url = pending_uris.lock().unwrap().remove(&navigation_id);
-                    let mut success = BOOL::default();
-                    if args.IsSuccess(&mut success).is_err() {
-                        return Ok(());
-                    }
-                    if success.as_bool() {
-                        confirm_committed_switch(&app, completed_url.as_deref());
-                        return Ok(());
-                    }
-                    // A non-zero HTTP status means the host answered; HTTP error
-                    // pages (for example an invalid-token 401) are not transport
-                    // failures and must keep rendering.
-                    let mut http_status = 0;
-                    if args
-                        .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
-                        .is_ok_and(|args| args.HttpStatusCode(&mut http_status).is_ok())
-                        && http_status > 0
-                    {
-                        return Ok(());
-                    }
-                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                    if args.WebErrorStatus(&mut status).is_err() {
-                        return Ok(());
-                    }
-                    if let Some(reason) =
-                        windows_navigation_failure_reason(status.0, completed_url.as_deref())
-                        && handle_host_switch_navigation_failure(
-                            &app,
-                            completed_url.as_deref(),
-                            &reason,
-                            true,
-                        )
-                    {
-                        restore_previous_document_after_rollback(&app);
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
+        webview.add_NavigationCompleted(&completed_handler, &mut token)?;
     }
     Ok(())
 }

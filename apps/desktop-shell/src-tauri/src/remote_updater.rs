@@ -188,6 +188,7 @@ mod engine {
         /// Start `program` with `args` and exit the current process.
         Launch { program: PathBuf, args: Vec<String> },
         /// The update was downloaded and verified but needs a manual step.
+        #[cfg_attr(target_os = "windows", allow(dead_code))]
         ManualRequired {
             message: String,
             download_path: PathBuf,

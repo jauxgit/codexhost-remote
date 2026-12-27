@@ -8,7 +8,10 @@
 
 #![cfg(feature = "remote-only")]
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::fs::File;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,7 +19,9 @@ use std::process::{Command, Stdio};
 use crate::remote_updater::{InstallAction, TargetAssets, UpdateSource, download_verified};
 
 /// Upper bound for the extracted application binary (zip-bomb guard).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const LINUX_BINARY_NAME: &str = "codexhost-remote";
 #[cfg(target_os = "windows")]
 const WINDOWS_BINARY_NAME: &str = "codexhost-remote.exe";
@@ -142,11 +147,13 @@ pub(crate) fn sanitize_archive_name(raw: &str) -> Result<Vec<String>, String> {
 /// True for a directory entry that only names the archive root (`./`, `/`
 /// after validation, or an empty name), which is common in `tar -C dir .`
 /// archives and carries no path to validate.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn is_archive_root_entry(raw: &str) -> bool {
     raw.split(['/', '\\'])
         .all(|part| part.is_empty() || part == ".")
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn write_entry_bounded(reader: &mut impl Read, dest: &Path, limit: u64) -> Result<u64, String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -179,6 +186,7 @@ fn write_entry_bounded(reader: &mut impl Read, dest: &Path, limit: u64) -> Resul
     Ok(total)
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn extract_from_tar_gz(archive: &Path, binary_name: &str, dest: &Path) -> Result<(), String> {
     let file = File::open(archive)
         .map_err(|error| format!("Cannot open {}: {error}", archive.display()))?;
@@ -244,6 +252,7 @@ fn extract_from_tar_gz(archive: &Path, binary_name: &str, dest: &Path) -> Result
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn extract_from_zip(archive: &Path, binary_name: &str, dest: &Path) -> Result<(), String> {
     let file = File::open(archive)
         .map_err(|error| format!("Cannot open {}: {error}", archive.display()))?;
@@ -294,6 +303,7 @@ fn extract_from_zip(archive: &Path, binary_name: &str, dest: &Path) -> Result<()
 
 /// Extracts only the application binary named `binary_name` from a verified
 /// `.tar.gz` or `.zip` archive into `dest`.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn extract_binary(archive: &Path, binary_name: &str, dest: &Path) -> Result<(), String> {
     let name = archive
         .file_name()
@@ -329,7 +339,7 @@ fn copy_file(source: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     copy_file(source, dest)?;
@@ -337,11 +347,7 @@ fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|error| format!("Cannot make {} executable: {error}", dest.display()))
 }
 
-#[cfg(not(unix))]
-fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
-    copy_file(source, dest)
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dir_is_writable(dir: &Path) -> bool {
     tempfile::NamedTempFile::new_in(dir).is_ok()
 }
@@ -398,6 +404,7 @@ pub(crate) fn swap_with_backup(current: &Path, replacement: &Path) -> Result<(),
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn restart_args(data_dir: &Path, explicit_data_dir: bool) -> Vec<String> {
     if explicit_data_dir {
         vec![
