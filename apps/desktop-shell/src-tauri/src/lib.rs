@@ -12,6 +12,8 @@ mod local_preferences;
 #[cfg(target_os = "macos")]
 mod menu;
 mod navigation;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod navigation_failure;
 mod notifications;
 #[cfg(target_os = "macos")]
 mod open_url;
@@ -127,6 +129,13 @@ pub(crate) struct PendingHostSwitch {
     pub(crate) is_home: bool,
 }
 
+/// A host switch whose document already committed (for example WebView2's
+/// built-in error page) so a late navigation failure can still roll it back.
+struct CommittedSwitchRollback {
+    origin: Url,
+    previous_active_origin: Option<Url>,
+}
+
 struct View {
     page: Page,
     idle: hibernate::IdleTimer,
@@ -138,6 +147,7 @@ struct View {
     home_nav_seq: u64,
     active_origin: Option<Url>,
     pending_switch: Option<PendingHostSwitch>,
+    committed_switch_rollback: Option<CommittedSwitchRollback>,
     session_origins: HashMap<String, Url>,
     recording_shortcut_windows: HashSet<String>,
     home_meta: Option<HomeComputerMeta>,
@@ -167,6 +177,9 @@ impl View {
     /// Keeps `active_origin` untouched while a host switch is merely in flight so failed
     /// navigations never revoke IPC privileges from the currently loaded page.
     fn commit_page_load_origin(&mut self, loaded_url: &Url) {
+        // Only a document committed from this exact host switch may be rolled
+        // back if the platform later reports that its navigation failed.
+        self.committed_switch_rollback = None;
         if self
             .pending_switch
             .as_ref()
@@ -181,6 +194,10 @@ impl View {
         if let Some(pending) = self.pending_switch.take()
             && is_live_web_document(loaded_url, &pending.origin)
         {
+            self.committed_switch_rollback = Some(CommittedSwitchRollback {
+                origin: pending.origin.clone(),
+                previous_active_origin: self.active_origin.clone(),
+            });
             if pending.is_home
                 || self
                     .home_login
@@ -204,7 +221,6 @@ impl View {
 
     /// Clear an in-flight host switch when provisional navigation fails before commit.
     /// Returns `true` only when a matching pending switch was rolled back.
-    #[cfg(any(target_os = "macos", test))]
     fn rollback_pending_switch(&mut self, failing_url: Option<&Url>) -> bool {
         let Some(pending) = self.pending_switch.as_ref() else {
             return false;
@@ -215,7 +231,43 @@ impl View {
             return false;
         }
         self.pending_switch = None;
+        self.committed_switch_rollback = None;
         true
+    }
+
+    /// Clear a host switch whose document committed (for example a platform
+    /// error page) when the platform then reports that its navigation failed.
+    /// Restores `active_origin` so a recovery navigation returns to the host
+    /// that was active before the failed switch.
+    fn rollback_committed_switch(&mut self, failing_url: Option<&Url>) -> bool {
+        let Some(url) = failing_url else {
+            return false;
+        };
+        let Some(snapshot) = self.committed_switch_rollback.as_ref() else {
+            return false;
+        };
+        if !is_same_web_origin(url, &snapshot.origin) {
+            return false;
+        }
+        let snapshot = self
+            .committed_switch_rollback
+            .take()
+            .expect("checked above");
+        self.active_origin = snapshot.previous_active_origin;
+        true
+    }
+
+    /// A committed host-switch document finished loading successfully, so it is
+    /// no longer eligible for rollback.
+    #[cfg(any(target_os = "windows", test))]
+    fn confirm_committed_switch(&mut self, loaded_url: &Url) {
+        if self
+            .committed_switch_rollback
+            .as_ref()
+            .is_some_and(|snapshot| is_same_web_origin(loaded_url, &snapshot.origin))
+        {
+            self.committed_switch_rollback = None;
+        }
     }
 
     pub(crate) fn origin_for_window(&self, label: &str) -> Option<&Url> {
@@ -366,7 +418,7 @@ extern "C" fn on_macos_navigation_failure(
             .to_str()
             .unwrap_or("Navigation failed")
     };
-    handle_host_switch_navigation_failure(app, failing, reason_text);
+    handle_host_switch_navigation_failure(app, failing, reason_text, false);
 }
 
 #[cfg(target_os = "macos")]
@@ -406,7 +458,6 @@ fn observe_macos_navigation_failure(
     Some(NavigationFailureGuard { observer })
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn sanitize_host_switch_failure_reason(reason: &str) -> String {
     let mut cleaned = String::new();
     for word in reason.split_whitespace() {
@@ -439,7 +490,6 @@ fn sanitize_host_switch_failure_reason(reason: &str) -> String {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn host_switch_failed_script(reason: &str) -> Option<String> {
     let sanitized = sanitize_host_switch_failure_reason(reason);
     let reason_json = serde_json::to_string(&sanitized).ok()?;
@@ -448,11 +498,11 @@ fn host_switch_failed_script(reason: &str) -> Option<String> {
     ))
 }
 
-#[cfg(target_os = "macos")]
 fn handle_host_switch_navigation_failure(
     app: &AppHandle,
     failing_url: Option<&str>,
     reason: &str,
+    committed_error_page: bool,
 ) -> bool {
     let Some(shell) = app.try_state::<Shell>() else {
         return false;
@@ -461,12 +511,21 @@ fn handle_host_switch_navigation_failure(
         return false;
     }
     let parsed_url = failing_url.and_then(|raw| Url::parse(raw).ok());
-    if remote_mode::remote_navigation_failed(app, parsed_url.as_ref(), reason) {
+    let remote_failed = if committed_error_page {
+        remote_mode::remote_navigation_failed_after_commit(app, parsed_url.as_ref(), reason)
+    } else {
+        remote_mode::remote_navigation_failed(app, parsed_url.as_ref(), reason)
+    };
+    if remote_failed {
         return true;
     }
     let rolled_back = {
         let mut view = shell.view.lock().unwrap();
-        view.rollback_pending_switch(parsed_url.as_ref())
+        if view.rollback_pending_switch(parsed_url.as_ref()) {
+            true
+        } else {
+            committed_error_page && view.rollback_committed_switch(parsed_url.as_ref())
+        }
     };
     if !rolled_back {
         return false;
@@ -1334,8 +1393,13 @@ fn create_main_window(app: &AppHandle, initial_path: &str) -> tauri::Result<()> 
     #[cfg(target_os = "linux")]
     {
         let drop_app = app.clone();
+        let nav_app = app.clone();
         if window
-            .with_webview(move |webview| linux_file_drop::install(&webview.inner(), drop_app))
+            .with_webview(move |webview| {
+                let view = webview.inner();
+                linux_file_drop::install(&view, drop_app);
+                navigation_failure::install_linux(&view, nav_app);
+            })
             .is_err()
         {
             eprintln!("CodexHost: could not watch dropped folder paths");
@@ -1344,10 +1408,16 @@ fn create_main_window(app: &AppHandle, initial_path: &str) -> tauri::Result<()> 
     #[cfg(target_os = "windows")]
     {
         let drop_app = app.clone();
+        let nav_app = app.clone();
         if window
             .with_webview(move |webview| {
                 if let Err(error) = windows_file_drop::install(&webview.controller(), drop_app) {
                     eprintln!("CodexHost: could not answer dropped folder paths: {error}");
+                }
+                if let Err(error) =
+                    navigation_failure::install_windows(&webview.controller(), nav_app)
+                {
+                    eprintln!("CodexHost: could not observe navigation failures: {error}");
                 }
             })
             .is_err()
@@ -2566,6 +2636,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 home_nav_seq: 0,
                 active_origin: remote_startup.active_origin,
                 pending_switch: initial_pending_switch,
+                committed_switch_rollback: None,
                 session_origins: HashMap::new(),
                 recording_shortcut_windows: HashSet::new(),
                 home_meta: None,
@@ -2934,6 +3005,40 @@ mod tests {
         main_page_recovery_url, parse_window_theme, permission_response,
     };
     use crate::navigation::LOADING;
+
+    fn test_view(
+        page: Page,
+        home_login: Option<Url>,
+        active_origin: Option<Url>,
+        pending_switch: Option<super::PendingHostSwitch>,
+        remote_entry_url: Option<Url>,
+    ) -> super::View {
+        super::View {
+            page,
+            idle: Default::default(),
+            wake_after_destroy: None,
+            memory_draft: false,
+            pending_notification: None,
+            home_login,
+            installed_home_origin: None,
+            home_nav_seq: 0,
+            active_origin,
+            pending_switch,
+            committed_switch_rollback: None,
+            session_origins: HashMap::new(),
+            recording_shortcut_windows: HashSet::new(),
+            home_meta: None,
+            pending_route: None,
+            host_route_revision: 0,
+            host_route_fallback: None,
+            web_content_recovery: Default::default(),
+            remote_target_id: None,
+            remote_target_name: None,
+            remote_entry_url,
+            remote_nav_seq: 0,
+            initial_message: None,
+        }
+    }
 
     #[test]
     fn declares_startup_diagnostics_for_the_main_web_window() {
@@ -3324,6 +3429,7 @@ mod tests {
             home_nav_seq: 0,
             active_origin: None,
             pending_switch: None,
+            committed_switch_rollback: None,
             session_origins: HashMap::new(),
             recording_shortcut_windows: HashSet::new(),
             home_meta: None,
@@ -3598,6 +3704,7 @@ mod tests {
                 origin: remote_b.clone(),
                 is_home: false,
             }),
+            committed_switch_rollback: None,
             session_origins: HashMap::new(),
             recording_shortcut_windows: HashSet::new(),
             home_meta: None,
@@ -3743,6 +3850,117 @@ mod tests {
         view.commit_page_load_origin(&home);
         assert!(view.active_origin.is_none());
         assert!(view.pending_switch.is_none());
+    }
+
+    #[test]
+    fn rolls_back_host_switches_after_an_error_page_committed() {
+        let home = Url::parse("http://127.0.0.1:4400/?token=home-secret").unwrap();
+        let home_origin = Url::parse("http://127.0.0.1:4400/").unwrap();
+        let remote_b = Url::parse("https://peer-b.example.com/").unwrap();
+        let remote_c = Url::parse("https://peer-c.example.com/").unwrap();
+        let remote_c_token = Url::parse("https://peer-c.example.com/#token=secret").unwrap();
+
+        // Full app host switch: C commits (for example WebView2's error page), then fails.
+        let mut view = test_view(
+            Page::Web,
+            Some(home.clone()),
+            Some(remote_b.clone()),
+            Some(super::PendingHostSwitch {
+                origin: remote_c.clone(),
+                is_home: false,
+            }),
+            None,
+        );
+        view.commit_page_load_origin(&remote_c);
+        assert!(view.pending_switch.is_none());
+        assert_eq!(view.active_origin.as_ref(), Some(&remote_c));
+        assert!(view.committed_switch_rollback.is_some());
+        assert_eq!(view.remote_nav_seq, 1);
+
+        // A failure for any other or unknown origin must not roll the committed switch back.
+        let other = Url::parse("https://peer-d.example.com/").unwrap();
+        assert!(!view.rollback_committed_switch(None));
+        assert!(!view.rollback_committed_switch(Some(&other)));
+        assert!(view.committed_switch_rollback.is_some());
+
+        // The failure for C restores the previously active host, not C itself.
+        assert!(view.rollback_committed_switch(Some(&remote_c_token)));
+        assert_eq!(view.active_origin.as_ref(), Some(&remote_b));
+        assert!(view.committed_switch_rollback.is_none());
+        assert!(!view.rollback_committed_switch(Some(&remote_c)));
+
+        // Success confirms the commit and discards the rollback snapshot.
+        view.pending_switch = Some(super::PendingHostSwitch {
+            origin: remote_c.clone(),
+            is_home: false,
+        });
+        view.commit_page_load_origin(&remote_c);
+        assert!(view.committed_switch_rollback.is_some());
+        view.confirm_committed_switch(&remote_c);
+        assert!(view.committed_switch_rollback.is_none());
+
+        // Switching back to Home and failing restores the previous remote host.
+        view.pending_switch = Some(super::PendingHostSwitch {
+            origin: home_origin.clone(),
+            is_home: true,
+        });
+        view.commit_page_load_origin(&home);
+        assert!(view.active_origin.is_none());
+        assert!(view.rollback_committed_switch(Some(&home)));
+        assert_eq!(view.active_origin.as_ref(), Some(&remote_c));
+
+        // The next unrelated document commit discards a stale snapshot.
+        let mut view = test_view(
+            Page::Web,
+            Some(home.clone()),
+            Some(remote_b.clone()),
+            Some(super::PendingHostSwitch {
+                origin: remote_c.clone(),
+                is_home: false,
+            }),
+            None,
+        );
+        view.commit_page_load_origin(&remote_c);
+        assert!(view.committed_switch_rollback.is_some());
+        view.commit_page_load_origin(&remote_c);
+        assert!(view.committed_switch_rollback.is_none());
+
+        // Pure remote mode: the failed document committed an error page.
+        let lan_origin = Url::parse("http://192.168.1.10:4400/").unwrap();
+        let entry = Url::parse("http://192.168.1.10:4400/?token=secret").unwrap();
+        let mut view = test_view(
+            Page::Web,
+            None,
+            None,
+            Some(super::PendingHostSwitch {
+                origin: lan_origin.clone(),
+                is_home: false,
+            }),
+            Some(entry),
+        );
+        view.commit_page_load_origin(&lan_origin);
+        assert_eq!(view.active_origin.as_ref(), Some(&lan_origin));
+        assert!(view.pending_switch.is_none());
+        assert!(crate::remote_mode::should_fallback_remote_failure(
+            &view.page,
+            view.home_login.as_ref(),
+            view.remote_entry_url.as_ref(),
+            view.pending_switch.as_ref(),
+            view.active_origin.as_ref(),
+            Some(&lan_origin),
+            true,
+        ));
+        assert!(!crate::remote_mode::should_fallback_remote_failure(
+            &view.page,
+            view.home_login.as_ref(),
+            view.remote_entry_url.as_ref(),
+            view.pending_switch.as_ref(),
+            view.active_origin.as_ref(),
+            Some(&lan_origin),
+            false,
+        ));
+        assert!(view.rollback_committed_switch(Some(&lan_origin)));
+        assert!(view.active_origin.is_none());
     }
 
     #[test]
@@ -3904,6 +4122,7 @@ mod tests {
             home_nav_seq: 0,
             active_origin: Some(remote.clone()),
             pending_switch: None,
+            committed_switch_rollback: None,
             session_origins: HashMap::from([("session-1".to_string(), remote.clone())]),
             recording_shortcut_windows: HashSet::new(),
             home_meta: None,

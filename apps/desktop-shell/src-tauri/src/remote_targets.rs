@@ -516,6 +516,11 @@ pub(crate) fn resolve_remote_target_with_fallback(
         .ok_or_else(|| "Remote peer was not found".into())
 }
 
+fn probe_timeout_message(target_url: &Url) -> String {
+    lan_timeout_hint(target_url, "Connection timed out.")
+        .unwrap_or_else(|| "Connection timed out".to_owned())
+}
+
 pub(crate) fn probe_remote_target(target_url: &Url) -> RemoteTargetTestResult {
     let Some(host) = target_url.host() else {
         return RemoteTargetTestResult::failure("Remote address is missing a host");
@@ -526,15 +531,20 @@ pub(crate) fn probe_remote_target(target_url: &Url) -> RemoteTargetTestResult {
     let started = Instant::now();
     let addresses = match resolve_addresses(host, port, PROBE_TIMEOUT) {
         Ok(addresses) => addresses,
-        Err(message) => return RemoteTargetTestResult::failure(message),
+        Err(ResolveAddressesError::TimedOut) => {
+            return RemoteTargetTestResult::failure(probe_timeout_message(target_url));
+        }
+        Err(ResolveAddressesError::Failed(message)) => {
+            return RemoteTargetTestResult::failure(message);
+        }
     };
     let mut last_error = None;
     for address in addresses {
         let Some(remaining) = PROBE_TIMEOUT.checked_sub(started.elapsed()) else {
-            return RemoteTargetTestResult::failure("Connection timed out");
+            return RemoteTargetTestResult::failure(probe_timeout_message(target_url));
         };
         if remaining.is_zero() {
-            return RemoteTargetTestResult::failure("Connection timed out");
+            return RemoteTargetTestResult::failure(probe_timeout_message(target_url));
         }
         match TcpStream::connect_timeout(&address, remaining) {
             Ok(_) => {
@@ -544,7 +554,7 @@ pub(crate) fn probe_remote_target(target_url: &Url) -> RemoteTargetTestResult {
         }
     }
     let message = match last_error.map(|error| error.kind()) {
-        Some(ErrorKind::TimedOut) => "Connection timed out".to_owned(),
+        Some(ErrorKind::TimedOut) => probe_timeout_message(target_url),
         Some(ErrorKind::ConnectionRefused) => "Remote host refused the connection".to_owned(),
         Some(kind) => format!("Could not connect to the remote host ({kind})"),
         None => "Remote host did not resolve to an address".to_owned(),
@@ -552,11 +562,16 @@ pub(crate) fn probe_remote_target(target_url: &Url) -> RemoteTargetTestResult {
     RemoteTargetTestResult::failure(message)
 }
 
+enum ResolveAddressesError {
+    TimedOut,
+    Failed(String),
+}
+
 fn resolve_addresses(
     host: Host<&str>,
     port: u16,
     timeout: Duration,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, ResolveAddressesError> {
     match host {
         Host::Ipv4(address) => Ok(vec![SocketAddr::new(address.into(), port)]),
         Host::Ipv6(address) => Ok(vec![SocketAddr::new(address.into(), port)]),
@@ -571,11 +586,13 @@ fn resolve_addresses(
             });
             match receiver.recv_timeout(timeout) {
                 Ok(Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
-                Ok(Ok(_)) => Err("Remote host did not resolve to an address".into()),
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err("Could not resolve remote host".into())
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => Err("Connection timed out".into()),
+                Ok(Ok(_)) => Err(ResolveAddressesError::Failed(
+                    "Remote host did not resolve to an address".into(),
+                )),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(
+                    ResolveAddressesError::Failed("Could not resolve remote host".into()),
+                ),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(ResolveAddressesError::TimedOut),
             }
         }
     }
@@ -931,6 +948,25 @@ fn classify_transport(url: &Url) -> RemoteTransportKind {
         return RemoteTransportKind::Lan;
     }
     RemoteTransportKind::Direct
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+pub(crate) fn lan_timeout_hint(target_url: &Url, prefix: &str) -> Option<String> {
+    if is_loopback_host(target_url) || classify_transport(target_url) != RemoteTransportKind::Lan {
+        return None;
+    }
+    let port = target_url.port_or_known_default()?;
+    Some(format!(
+        "{prefix} Check that the host firewall allows inbound TCP port {port} and both devices are on the same network."
+    ))
 }
 
 fn is_tailscale_ip(ip: std::net::Ipv4Addr) -> bool {
@@ -1400,6 +1436,43 @@ mod tests {
         assert!(result.ok);
         assert!(result.latency_ms.is_some());
         accept.join().unwrap();
+    }
+
+    #[test]
+    fn lan_probe_timeout_hint_names_the_port_without_leaking_tokens() {
+        let lan = Url::parse("http://192.168.1.10:4400/?token=secret").unwrap();
+        let message = probe_timeout_message(&lan);
+        assert_eq!(
+            message,
+            "Connection timed out. Check that the host firewall allows inbound TCP port 4400 and both devices are on the same network."
+        );
+        assert!(!message.contains("secret"));
+        assert!(message.chars().count() <= 200);
+
+        let remote = Url::parse("https://host.example.com/").unwrap();
+        assert_eq!(probe_timeout_message(&remote), "Connection timed out");
+    }
+
+    #[test]
+    fn loopback_timeouts_do_not_get_lan_firewall_hints() {
+        for raw in [
+            "http://127.0.0.1:54321/#token=secret",
+            "http://127.0.0.1:4400/",
+            "http://127.0.0.2:4400/",
+            "http://localhost:4400/",
+            "https://localhost:4400/",
+            "http://[::1]:4400/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                lan_timeout_hint(&url, "Connection timed out."),
+                None,
+                "{raw}"
+            );
+            assert_eq!(probe_timeout_message(&url), "Connection timed out", "{raw}");
+        }
+        let lan = Url::parse("http://192.168.1.10:4400/?token=secret").unwrap();
+        assert!(lan_timeout_hint(&lan, "Connection timed out.").is_some());
     }
 
     #[test]

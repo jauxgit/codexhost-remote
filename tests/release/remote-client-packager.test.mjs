@@ -876,7 +876,10 @@ describe("CodexHost Remote Linux packaging", () => {
 describe("CodexHost Remote platform package definitions", () => {
   it("defines an independent macOS app bundle and DMG script", async () => {
     const scriptPath = path.join(root, "scripts/release/macos/package-remote.sh");
-    const source = await readFile(scriptPath, "utf8");
+    const [source, shellPlist] = await Promise.all([
+      readFile(scriptPath, "utf8"),
+      readFile(path.join(root, "apps/desktop-shell/src-tauri/Info.plist"), "utf8"),
+    ]);
     expect(source).toContain('*/"CodexHost Remote.app")');
     expect(source).toContain('cp "$BINARY_PATH" "$CONTENTS/MacOS/codexhost-remote"');
     expect(source).toContain("<key>CFBundleExecutable</key>\n  <string>codexhost-remote</string>");
@@ -891,6 +894,27 @@ describe("CodexHost Remote platform package definitions", () => {
     expect(source).toContain("codesign --verify --deep --strict");
     expect(source).toContain("hdiutil verify");
     expect(source).toContain('SIGN_IDENTITY="${CODEXHOST_MACOS_SIGN_IDENTITY:--}"');
+    const transportSecurity = [
+      "<key>NSAppTransportSecurity</key>",
+      "  <dict>",
+      "    <key>NSAllowsLocalNetworking</key>",
+      "    <true/>",
+      "  </dict>",
+    ].join("\n");
+    for (const [plist, description] of [
+      [source, "CodexHost Remote connects to your CodexHost computer on the local network."],
+      [shellPlist, "CodexHost connects to your CodexHost computer on the local network."],
+    ]) {
+      expect(plist).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+      expect(plist).toContain('<plist version="1.0">');
+      expect(plist).toContain("</dict>\n</plist>");
+      expect(plist).toContain(`  ${transportSecurity}`);
+      expect(plist).toContain(
+        `<key>NSLocalNetworkUsageDescription</key>\n  <string>${description}</string>`,
+      );
+      expect(plist).not.toContain("NSAllowsArbitraryLoads");
+    }
+    expect(shellPlist.trimEnd().endsWith("</plist>")).toBe(true);
     for (const forbidden of [
       "runtime/node",
       "codexhost-shim",

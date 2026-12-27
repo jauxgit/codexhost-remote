@@ -430,26 +430,34 @@ pub(crate) fn navigate_pure_remote(app: &AppHandle, url: Url) -> bool {
 
 fn remote_navigation_timed_out(app: &AppHandle, sequence: u64) -> bool {
     let shell = app.state::<Shell>();
-    let should_fail = {
+    let (should_fail, remote_entry_url) = {
         let view = shell.view.lock().unwrap();
-        should_fail_remote_timeout(
-            sequence,
-            view.remote_nav_seq,
-            &view.page,
-            view.home_login.as_ref(),
-            view.remote_entry_url.as_ref(),
-            view.pending_switch.as_ref(),
+        (
+            should_fail_remote_timeout(
+                sequence,
+                view.remote_nav_seq,
+                &view.page,
+                view.home_login.as_ref(),
+                view.remote_entry_url.as_ref(),
+                view.pending_switch.as_ref(),
+            ),
+            view.remote_entry_url.clone(),
         )
     };
     if should_fail {
-        remote_navigation_failed(
-            app,
-            None,
-            "Remote connection timed out or the host is unreachable",
-        )
+        let message = remote_navigation_timeout_message(remote_entry_url.as_ref());
+        remote_navigation_failed(app, None, &message)
     } else {
         false
     }
+}
+
+fn remote_navigation_timeout_message(remote_entry_url: Option<&Url>) -> String {
+    remote_entry_url
+        .and_then(|url| {
+            crate::remote_targets::lan_timeout_hint(url, "Remote connection timed out.")
+        })
+        .unwrap_or_else(|| "Remote connection timed out or the host is unreachable".to_owned())
 }
 
 fn should_fail_remote_timeout(
@@ -512,16 +520,38 @@ pub(crate) fn remote_navigation_failed(
     failing_url: Option<&Url>,
     reason: &str,
 ) -> bool {
+    remote_navigation_failed_with_commit(app, failing_url, reason, false)
+}
+
+/// Windows WebView2 commits its built-in error page before reporting the failed
+/// navigation, so the pending switch is already gone; let the fallback also
+/// match the committed error page origin.
+pub(crate) fn remote_navigation_failed_after_commit(
+    app: &AppHandle,
+    failing_url: Option<&Url>,
+    reason: &str,
+) -> bool {
+    remote_navigation_failed_with_commit(app, failing_url, reason, true)
+}
+
+fn remote_navigation_failed_with_commit(
+    app: &AppHandle,
+    failing_url: Option<&Url>,
+    reason: &str,
+    committed_error_page: bool,
+) -> bool {
     let shell = app.state::<Shell>();
     let should_fallback = {
         let view = shell.view.lock().unwrap();
-        if view.home_login.is_some() || view.remote_entry_url.is_none() {
-            false
-        } else if let Some(pending) = view.pending_switch.as_ref() {
-            failing_url.is_none_or(|url| is_same_web_origin(url, &pending.origin))
-        } else {
-            false
-        }
+        should_fallback_remote_failure(
+            &view.page,
+            view.home_login.as_ref(),
+            view.remote_entry_url.as_ref(),
+            view.pending_switch.as_ref(),
+            view.active_origin.as_ref(),
+            failing_url,
+            committed_error_page,
+        )
     };
     if !should_fallback {
         return false;
@@ -534,9 +564,31 @@ pub(crate) fn remote_navigation_failed(
         view.active_origin = None;
         view.pending_switch = None;
         view.pending_route = None;
+        view.committed_switch_rollback = None;
     }
     crate::navigate_loading(app, Status::Error);
     true
+}
+
+pub(crate) fn should_fallback_remote_failure(
+    page: &Page,
+    home_login: Option<&Url>,
+    remote_entry_url: Option<&Url>,
+    pending_switch: Option<&PendingHostSwitch>,
+    active_origin: Option<&Url>,
+    failing_url: Option<&Url>,
+    committed_error_page: bool,
+) -> bool {
+    if home_login.is_some() || remote_entry_url.is_none() {
+        return false;
+    }
+    if let Some(pending) = pending_switch {
+        return failing_url.is_none_or(|url| is_same_web_origin(url, &pending.origin));
+    }
+    committed_error_page
+        && matches!(page, Page::Web)
+        && failing_url
+            .is_some_and(|url| active_origin.is_some_and(|origin| is_same_web_origin(url, origin)))
 }
 
 pub(crate) fn activate_startup_target(app: &AppHandle, target_id: &str) {
@@ -1299,6 +1351,135 @@ mod tests {
             Some(&remote),
             None
         ));
+    }
+
+    #[test]
+    fn committed_error_page_fallback_is_limited_to_the_pure_remote_page() {
+        let entry = Url::parse("https://peer.example.com/#token=secret").unwrap();
+        let origin = Url::parse("https://peer.example.com/").unwrap();
+        let other = Url::parse("https://other.example.com/").unwrap();
+        let home = Url::parse("http://127.0.0.1:4400/").unwrap();
+        let pending = PendingHostSwitch {
+            origin: origin.clone(),
+            is_home: false,
+        };
+
+        // The pending-switch rules stay unchanged.
+        assert!(should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            Some(&pending),
+            None,
+            Some(&origin),
+            false
+        ));
+        assert!(should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            Some(&pending),
+            None,
+            None,
+            false
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            Some(&pending),
+            None,
+            Some(&other),
+            false
+        ));
+
+        // A committed error page is only rolled back for the pure remote page.
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            None,
+            Some(&origin),
+            Some(&origin),
+            false
+        ));
+        assert!(should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            None,
+            Some(&origin),
+            Some(&origin),
+            true
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            None,
+            Some(&origin),
+            Some(&other),
+            true
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            Some(&entry),
+            None,
+            None,
+            Some(&origin),
+            true
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Loading(Status::Error, None),
+            None,
+            Some(&entry),
+            None,
+            Some(&origin),
+            Some(&origin),
+            true
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            Some(&home),
+            Some(&entry),
+            None,
+            Some(&origin),
+            Some(&origin),
+            true
+        ));
+        assert!(!should_fallback_remote_failure(
+            &Page::Web,
+            None,
+            None,
+            None,
+            Some(&origin),
+            Some(&origin),
+            true
+        ));
+    }
+
+    #[test]
+    fn lan_remote_navigation_timeout_hint_names_the_port_without_leaking_tokens() {
+        let lan = Url::parse("http://192.168.1.10:4400/?token=secret").unwrap();
+        let message = remote_navigation_timeout_message(Some(&lan));
+        assert_eq!(
+            message,
+            "Remote connection timed out. Check that the host firewall allows inbound TCP port 4400 and both devices are on the same network."
+        );
+        assert!(!message.contains("secret"));
+        assert!(message.chars().count() <= 200);
+        assert_eq!(sanitize_remote_reason(&message), message);
+
+        let remote = Url::parse("https://host.example.com/").unwrap();
+        assert_eq!(
+            remote_navigation_timeout_message(Some(&remote)),
+            "Remote connection timed out or the host is unreachable"
+        );
+        assert_eq!(
+            remote_navigation_timeout_message(None),
+            "Remote connection timed out or the host is unreachable"
+        );
     }
 
     #[test]

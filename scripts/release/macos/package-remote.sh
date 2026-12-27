@@ -128,8 +128,15 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <string>12.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>CodexHost Remote connects to your CodexHost computer on the local network.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>CodexHost Remote uses the microphone for voice input.</string>
 </dict>
