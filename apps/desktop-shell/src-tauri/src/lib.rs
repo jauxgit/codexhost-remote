@@ -93,6 +93,7 @@ struct WebAccessInfo {
     web_login_url: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
     Onboarding,
     Dormant,
@@ -2839,6 +2840,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             view.memory_draft = false;
                             view.installed_home_origin = None;
                             view.pending_switch = None;
+                            view.committed_switch_rollback = None;
                             view.wake_after_destroy.take()
                         };
                         if let Some(wake) = wake {

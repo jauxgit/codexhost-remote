@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::navigation::LOADING;
 use crate::remote_mode::{
     apply_remote_entry, main_window_is_onboarding, sanitize_remote_reason, show_onboarding_message,
 };
@@ -9,7 +10,7 @@ use crate::remote_ssh::{
     self, SshConnection, SshFailure, SshFailureKind, SshStartupRequest, SshTargetConfig,
 };
 use crate::remote_ssh_secrets;
-use crate::{Page, Shell, Status};
+use crate::{Activation, MAIN, Page, Shell, Status};
 
 pub(crate) async fn choose_ssh_target(
     app: AppHandle,
@@ -159,6 +160,27 @@ pub(crate) fn start_ssh_startup(app: &AppHandle) {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshReconnectWindowPlan {
+    Wake,
+    Create,
+    Reuse,
+}
+
+fn plan_ssh_reconnect_window(has_window: bool, page: &Page) -> SshReconnectWindowPlan {
+    if matches!(page, Page::Hibernated) {
+        if has_window {
+            SshReconnectWindowPlan::Wake
+        } else {
+            SshReconnectWindowPlan::Create
+        }
+    } else if has_window {
+        SshReconnectWindowPlan::Reuse
+    } else {
+        SshReconnectWindowPlan::Create
+    }
+}
+
 pub(crate) fn schedule_ssh_reconnect(
     app: &AppHandle,
     reset_recovery: bool,
@@ -167,16 +189,33 @@ pub(crate) fn schedule_ssh_reconnect(
     let Some(info) = remote_ssh::session_reconnect_info() else {
         return false;
     };
+    let has_window = app.get_window(MAIN).is_some();
+    let plan = {
+        let shell = app.state::<Shell>();
+        let view = shell.view.lock().unwrap();
+        plan_ssh_reconnect_window(has_window, &view.page)
+    };
+    if plan == SshReconnectWindowPlan::Wake {
+        let shell = app.state::<Shell>();
+        let mut view = shell.view.lock().unwrap();
+        if let Some(route) = route {
+            view.pending_route = Some(route.to_owned());
+        }
+        view.wake_after_destroy = Some(Activation::Show);
+        return true;
+    }
     if remote_ssh::is_connecting(&info.target_id) {
         if let Some(route) = route {
             let shell = app.state::<Shell>();
             shell.view.lock().unwrap().pending_route = Some(route.to_owned());
         }
+        ensure_reconnect_window(app, plan);
         return true;
     }
-    {
+    let previous_page = {
         let shell = app.state::<Shell>();
         let mut view = shell.view.lock().unwrap();
+        let previous_page = view.page.clone();
         view.page = Page::Loading(Status::Starting, None);
         view.active_origin = None;
         view.pending_switch = None;
@@ -187,6 +226,14 @@ pub(crate) fn schedule_ssh_reconnect(
         if reset_recovery {
             view.web_content_recovery.reset();
         }
+        previous_page
+    };
+    if plan == SshReconnectWindowPlan::Create
+        && let Err(error) = crate::create_main_window(app, LOADING)
+    {
+        eprintln!("CodexHost: could not create the remote desktop window: {error}");
+        app.state::<Shell>().view.lock().unwrap().page = previous_page;
+        return true;
     }
     let shell = app.state::<Shell>();
     shell.sidebar_browser.close_all(app);
@@ -214,7 +261,17 @@ pub(crate) fn schedule_ssh_reconnect(
             finish_ssh_startup(&handle, request, generation, outcome);
         });
     });
+    crate::set_visible(app, true);
     true
+}
+
+fn ensure_reconnect_window(app: &AppHandle, plan: SshReconnectWindowPlan) {
+    if plan == SshReconnectWindowPlan::Create
+        && let Err(error) = crate::create_main_window(app, LOADING)
+    {
+        eprintln!("CodexHost: could not create the remote desktop window: {error}");
+    }
+    crate::set_visible(app, true);
 }
 
 fn ssh_task_outcome(
@@ -276,4 +333,33 @@ fn fail_ssh_loading(app: &AppHandle, message: &str) {
         view.pending_switch = None;
     }
     crate::navigate_loading(app, Status::Error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_ssh_reconnect_windows_for_hibernated_and_live_pages() {
+        assert_eq!(
+            plan_ssh_reconnect_window(true, &Page::Hibernated),
+            SshReconnectWindowPlan::Wake
+        );
+        assert_eq!(
+            plan_ssh_reconnect_window(false, &Page::Hibernated),
+            SshReconnectWindowPlan::Create
+        );
+        assert_eq!(
+            plan_ssh_reconnect_window(true, &Page::Web),
+            SshReconnectWindowPlan::Reuse
+        );
+        assert_eq!(
+            plan_ssh_reconnect_window(false, &Page::Web),
+            SshReconnectWindowPlan::Create
+        );
+        assert_eq!(
+            plan_ssh_reconnect_window(true, &Page::Loading(Status::Error, None)),
+            SshReconnectWindowPlan::Reuse
+        );
+    }
 }
